@@ -28,13 +28,13 @@ import { ListViewFilterOperator } from 'src/components/ListView/types';
  * user-facing terminology is "archived".)
  */
 
-export type ArchivedType = 'chart' | 'dashboard' | 'dataset';
+export type ArchivedType = 'chart' | 'dashboard' | 'dataset' | 'semantic_view';
 
 export interface ArchivedTypeConfig {
   /** REST resource segment: `/api/v1/<resource>/`. */
   resource: string;
   /** The row's name field per type. */
-  nameField: 'slice_name' | 'dashboard_title' | 'table_name';
+  nameField: 'slice_name' | 'dashboard_title' | 'table_name' | 'name';
   /** The rison filter operator that returns only soft-deleted (archived) rows. */
   deletedStateOperator: ListViewFilterOperator;
   /** Rison operator for the archived-within-N-days preset filter. */
@@ -44,7 +44,7 @@ export interface ArchivedTypeConfig {
    * Used to offer only the types the viewer can actually load; the APIs
    * remain the enforcement point.
    */
-  permissionResource: 'Chart' | 'Dashboard' | 'Dataset';
+  permissionResource: 'Chart' | 'Dashboard' | 'Dataset' | 'SemanticView';
 }
 
 /**
@@ -56,6 +56,7 @@ export const ARCHIVED_TYPES: readonly ArchivedType[] = [
   'chart',
   'dashboard',
   'dataset',
+  'semantic_view',
 ];
 
 export const ARCHIVED_TYPE_CONFIG: Record<ArchivedType, ArchivedTypeConfig> = {
@@ -80,6 +81,13 @@ export const ARCHIVED_TYPE_CONFIG: Record<ArchivedType, ArchivedTypeConfig> = {
     deletedRecencyOperator: ListViewFilterOperator.DatasetDeletedRecency,
     permissionResource: 'Dataset',
   },
+  semantic_view: {
+    resource: 'semantic_view',
+    nameField: 'name',
+    deletedStateOperator: ListViewFilterOperator.SemanticViewDeletedState,
+    deletedRecencyOperator: ListViewFilterOperator.SemanticViewDeletedRecency,
+    permissionResource: 'SemanticView',
+  },
 };
 
 /** A normalized row in the Archive table (per-type projection). */
@@ -103,3 +111,41 @@ export interface ArchivedItem {
   // dynamically via the type config, so the index signature remains.
   [key: string]: unknown;
 }
+
+export interface PurgeImpactItem {
+  uuid: string;
+  name: string;
+  archived: boolean;
+  url?: string | null;
+}
+
+export interface PurgeImpactCollection {
+  count: number;
+  restricted_count: number;
+  result: PurgeImpactItem[];
+}
+
+export interface PurgeImpactResponse {
+  impact_token: string;
+  charts: PurgeImpactCollection;
+  dashboards: PurgeImpactCollection;
+}
+
+export interface PurgeImpactChangedResponse {
+  message: string;
+  reason: 'purge_impact_changed';
+  impact: PurgeImpactResponse;
+}
+
+export type ArchivedDatasetPurgeModalState =
+  | { status: 'closed' }
+  | { status: 'loading'; item: ArchivedItem }
+  | { status: 'ready'; item: ArchivedItem; impact: PurgeImpactResponse }
+  | { status: 'submitting'; item: ArchivedItem; impact: PurgeImpactResponse }
+  | {
+      status: 'changed';
+      item: ArchivedItem;
+      impact: PurgeImpactResponse;
+      message: string;
+    }
+  | { status: 'error'; item: ArchivedItem; message: string };

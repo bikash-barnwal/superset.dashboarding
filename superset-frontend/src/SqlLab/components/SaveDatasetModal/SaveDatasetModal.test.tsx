@@ -19,17 +19,20 @@
 import { act, type ComponentProps } from 'react';
 import {
   cleanup,
+  createStore,
   fireEvent,
   render,
   screen,
   userEvent,
   waitFor,
 } from 'spec/helpers/testing-library';
+import reducerIndex from 'spec/helpers/reducerIndex';
 import fetchMock from 'fetch-mock';
 import { SaveDatasetModal } from 'src/SqlLab/components/SaveDatasetModal';
 import { createDatasource } from 'src/SqlLab/actions/sqlLab';
 import { user, testQuery, mockdatasets } from 'src/SqlLab/fixtures';
 import { FeatureFlag, SupersetClient } from '@superset-ui/core';
+import rison from 'rison';
 
 const mockedProps = {
   visible: true,
@@ -61,6 +64,12 @@ jest.useFakeTimers({ advanceTimers: true });
 
 beforeEach(() => {
   cleanup();
+});
+
+afterEach(() => {
+  // In-body restores are skipped when an assertion throws, leaking a
+  // configured spy into later tests.
+  jest.restoreAllMocks();
 });
 
 // Mock createDatasource to return a thunk that resolves with the dataset's
@@ -149,14 +158,14 @@ describe('SaveDatasetModal', () => {
     await waitFor(() => expect(saveBtn).toBeEnabled());
   });
 
-  test('renders an overwrite button when "Overwrite existing" is selected', () => {
+  test('renders an overwrite button when "Overwrite existing" is selected', async () => {
     renderModal();
 
     // Click the overwrite radio button to reveal the overwrite confirmation and back buttons
     const overwriteRadioBtn = screen.getByRole('radio', {
       name: /overwrite existing/i,
     });
-    userEvent.click(overwriteRadioBtn);
+    await userEvent.click(overwriteRadioBtn);
 
     expect(
       screen.getByRole('button', { name: /overwrite/i }),
@@ -193,7 +202,7 @@ describe('SaveDatasetModal', () => {
     });
 
     // Select the first "existing dataset" from the listbox
-    const option = screen.getAllByText('coolest table 0')[1];
+    const option = screen.getAllByText('schema 0.coolest table 0')[0];
     await userEvent.click(option);
 
     // Overwrite button should now be enabled
@@ -224,7 +233,7 @@ describe('SaveDatasetModal', () => {
     });
 
     // Select the first "existing dataset" from the listbox
-    const option = screen.getAllByText('coolest table 0')[1];
+    const option = screen.getAllByText('schema 0.coolest table 0')[0];
     await userEvent.click(option);
 
     // Click the overwrite button to access the confirmation screen
@@ -246,6 +255,214 @@ describe('SaveDatasetModal', () => {
     ).toBeInTheDocument();
   });
 
+  test('distinguishes datasets that share a table name and overwrites the selected one', async () => {
+    // Datasets are unique by database, catalog, schema and table name, so the
+    // same table name can legitimately appear several times.
+    const sameNameDatasets = [
+      {
+        ...mockdatasets[0],
+        id: 11,
+        database: { database_name: 'warehouse' },
+        schema: 'staging',
+        table_name: 'task_instance',
+      },
+      {
+        ...mockdatasets[0],
+        id: 22,
+        database: { database_name: 'warehouse' },
+        schema: 'prod',
+        table_name: 'task_instance',
+      },
+      // Same schema and table as the one above — only the database differs
+      {
+        ...mockdatasets[0],
+        id: 33,
+        database: { database_name: 'analytics' },
+        catalog: 'reporting',
+        schema: 'prod',
+        table_name: 'task_instance',
+      },
+    ];
+    // Pad past a single API page so the search cannot be served from options
+    // already in memory — it has to reach the API.
+    const PAGE_SIZE = 100;
+    const allDatasets = [
+      ...sameNameDatasets,
+      ...Array.from({ length: PAGE_SIZE * 2 }, (_, i) => ({
+        ...mockdatasets[0],
+        id: 1000 + i,
+        database: { database_name: 'warehouse' },
+        schema: `schema_${i}`,
+        table_name: `table_${i}`,
+      })),
+    ];
+    // Filter and paginate the way the API does — a mock that returns
+    // everything regardless of the search hides server-side mismatches.
+    const getSpy = jest
+      .spyOn(SupersetClient, 'get')
+      .mockImplementation(({ endpoint }: any) => {
+        const { filters } = rison.decode(
+          endpoint.slice(endpoint.indexOf('q=') + 2),
+        ) as { filters: { col: string; opr: string; value: any }[] };
+        const matches = allDatasets.filter(dataset =>
+          filters.every(({ col, value }) =>
+            col === 'table_name' ? dataset.table_name.includes(value) : true,
+          ),
+        );
+        return Promise.resolve({
+          json: { result: matches.slice(0, PAGE_SIZE), count: matches.length },
+        }) as any;
+      });
+    const putSpy = jest
+      .spyOn(SupersetClient, 'put')
+      .mockResolvedValue({ json: { result: { id: 33 } } } as any);
+
+    renderModal();
+
+    await userEvent.click(
+      screen.getByRole('radio', { name: /overwrite existing/i }),
+    );
+    const combobox = screen.getByRole('combobox', {
+      name: /existing dataset/i,
+    });
+    await userEvent.click(combobox);
+    await act(async () => {
+      jest.runAllTimers();
+    });
+    await waitFor(() => {
+      const loading = screen.queryByText('Loading...');
+      expect(loading === null || !loading.checkVisibility()).toBe(true);
+    });
+
+    await userEvent.type(combobox, 'task_instance');
+    await act(async () => {
+      jest.runAllTimers();
+    });
+    expect(
+      await screen.findAllByText('warehouse.staging.task_instance'),
+    ).toHaveLength(1);
+    expect(
+      await screen.findAllByText('warehouse.prod.task_instance'),
+    ).toHaveLength(1);
+    expect(
+      await screen.findAllByText('analytics.reporting.prod.task_instance'),
+    ).toHaveLength(1);
+
+    // Qualifying the search narrows the list, skipping the catalog included.
+    await userEvent.clear(combobox);
+    await userEvent.click(combobox);
+    await userEvent.type(combobox, 'analytics.prod.task_instance');
+    await act(async () => {
+      jest.runAllTimers();
+    });
+    await act(async () => {
+      jest.runAllTimers();
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByText('warehouse.prod.task_instance'),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByText('warehouse.staging.task_instance'),
+    ).not.toBeInTheDocument();
+
+    await userEvent.click(
+      screen.getByText('analytics.reporting.prod.task_instance'),
+    );
+    await userEvent.click(screen.getByRole('button', { name: /overwrite/i }));
+    await screen.findByText(/are you sure you want to overwrite this dataset/i);
+    await userEvent.click(screen.getByRole('button', { name: /overwrite/i }));
+
+    await waitFor(() => {
+      expect(
+        putSpy.mock.calls.some(([req]) =>
+          req.endpoint?.includes('api/v1/dataset/33'),
+        ),
+      ).toBe(true);
+    });
+
+    getSpy.mockRestore();
+    putSpy.mockRestore();
+  });
+
+  test('tells a catalog-only dataset apart from a schema-only one', async () => {
+    const getSpy = jest.spyOn(SupersetClient, 'get').mockResolvedValue({
+      json: {
+        result: [
+          {
+            ...mockdatasets[0],
+            id: 44,
+            database: { database_name: 'analytics' },
+            catalog: 'reporting',
+            schema: null,
+            table_name: 'sales',
+          },
+          {
+            ...mockdatasets[0],
+            id: 55,
+            database: { database_name: 'analytics' },
+            catalog: null,
+            schema: 'reporting',
+            table_name: 'sales',
+          },
+        ],
+        count: 2,
+      },
+    } as any);
+
+    renderModal();
+
+    await userEvent.click(
+      screen.getByRole('radio', { name: /overwrite existing/i }),
+    );
+    await userEvent.click(
+      screen.getByRole('combobox', { name: /existing dataset/i }),
+    );
+    await act(async () => {
+      jest.runAllTimers();
+    });
+
+    expect(
+      await screen.findAllByText('analytics.reporting..sales'),
+    ).toHaveLength(1);
+    expect(
+      await screen.findAllByText('analytics.reporting.sales'),
+    ).toHaveLength(1);
+
+    getSpy.mockRestore();
+  });
+
+  test('requests the page the overwrite select asks for', async () => {
+    const getSpy = jest
+      .spyOn(SupersetClient, 'get')
+      .mockResolvedValue({ json: { result: [], count: 0 } } as any);
+
+    renderModal();
+
+    await userEvent.click(
+      screen.getByRole('radio', { name: /overwrite existing/i }),
+    );
+    await userEvent.click(
+      screen.getByRole('combobox', { name: /existing dataset/i }),
+    );
+    await act(async () => {
+      jest.runAllTimers();
+    });
+
+    await waitFor(() => {
+      const endpoint = getSpy.mock.calls
+        .map(([req]) => req.endpoint ?? '')
+        .find(e => e.includes('/api/v1/dataset/?q='));
+      expect(endpoint).toBeDefined();
+      expect(
+        rison.decode(endpoint!.slice(endpoint!.indexOf('q=') + 2)),
+      ).toMatchObject({ page: 0, page_size: expect.any(Number) });
+    });
+
+    getSpy.mockRestore();
+  });
+
   test('sends the schema when creating the dataset', async () => {
     renderModal();
 
@@ -255,7 +472,7 @@ describe('SaveDatasetModal', () => {
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     expect(createDatasource).toHaveBeenCalledWith({
       datasourceName: 'my dataset',
@@ -276,7 +493,7 @@ describe('SaveDatasetModal', () => {
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     expect(createDatasource).toHaveBeenCalledWith(
       expect.objectContaining({ datasourceName: 'my dataset' }),
@@ -294,7 +511,7 @@ describe('SaveDatasetModal', () => {
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     expect(createDatasource).toHaveBeenCalledWith({
       datasourceName: 'my dataset',
@@ -320,7 +537,7 @@ describe('SaveDatasetModal', () => {
     expect(screen.getByRole('checkbox')).toBeInTheDocument();
   });
 
-  test('correctly includes template parameters when template processing is enabled', () => {
+  test('correctly includes template parameters when template processing is enabled', async () => {
     // @ts-expect-error
     global.featureFlags = {
       [FeatureFlag.EnableTemplateProcessing]: true,
@@ -334,12 +551,12 @@ describe('SaveDatasetModal', () => {
     const inputFieldText = screen.getByDisplayValue(/unimportant/i);
     fireEvent.change(inputFieldText, { target: { value: 'my dataset' } });
 
-    userEvent.click(screen.getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('checkbox'));
 
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     expect(createDatasource).toHaveBeenCalledWith({
       datasourceName: 'my dataset',
@@ -351,7 +568,7 @@ describe('SaveDatasetModal', () => {
     });
   });
 
-  test('correctly excludes template parameters when template processing is enabled', () => {
+  test('correctly excludes template parameters when template processing is enabled', async () => {
     // @ts-expect-error
     global.featureFlags = {
       [FeatureFlag.EnableTemplateProcessing]: true,
@@ -365,12 +582,12 @@ describe('SaveDatasetModal', () => {
     const inputFieldText = screen.getByDisplayValue(/unimportant/i);
     fireEvent.change(inputFieldText, { target: { value: 'my dataset' } });
 
-    userEvent.click(screen.getByRole('checkbox'));
+    await userEvent.click(screen.getByRole('checkbox'));
 
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     expect(createDatasource).toHaveBeenCalledWith({
       datasourceName: 'my dataset',
@@ -401,8 +618,8 @@ describe('SaveDatasetModal', () => {
       expect(loading === null || !loading.checkVisibility()).toBe(true);
     });
     // Pick an existing dataset (use the listbox item, not the input mirror)
-    const options = await screen.findAllByText('coolest table 0');
-    await userEvent.click(options[1]);
+    const options = await screen.findAllByText('schema 0.coolest table 0');
+    await userEvent.click(options[0]);
     // First overwrite click → confirmation screen
     await userEvent.click(screen.getByRole('button', { name: /overwrite/i }));
     // Wait for the confirmation screen to render
@@ -511,11 +728,44 @@ describe('SaveDatasetModal', () => {
     const saveConfirmationBtn = screen.getByRole('button', {
       name: /save/i,
     });
-    userEvent.click(saveConfirmationBtn);
+    await userEvent.click(saveConfirmationBtn);
 
     await waitFor(() => {
       expect(clearDatasetCache).toHaveBeenCalledWith(123);
     });
+  });
+
+  test('surfaces the error and keeps the modal open when saving fails', async () => {
+    // The chart-payload step's toast was built but never dispatched, so a
+    // failure there was silent.
+    const postFormData = jest.spyOn(
+      require('src/explore/exploreUtils/formData'),
+      'postFormData',
+    );
+    postFormData.mockRejectedValue(new Error('Boom'));
+    const onHide = jest.fn();
+    const store = createStore({ user }, reducerIndex);
+
+    render(<SaveDatasetModal {...mockedProps} onHide={onHide} />, { store });
+
+    fireEvent.change(screen.getByDisplayValue(/unimportant/i), {
+      target: { value: 'my dataset' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    // `createStore` builds its reducer map at runtime, so state isn't typed.
+    const toasts = () =>
+      (
+        store.getState() as unknown as {
+          messageToasts: { toastType: string }[];
+        }
+      ).messageToasts;
+
+    await waitFor(() => {
+      expect(toasts()).toHaveLength(1);
+    });
+    expect(toasts()[0].toastType).toBe('DANGER_TOAST');
+    expect(onHide).not.toHaveBeenCalled();
   });
 
   test('clearDatasetCache is imported and available', () => {
